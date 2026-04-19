@@ -1,14 +1,18 @@
 package com.sametech;
 
+import com.sametech.handler.Login;
+import com.sametech.handler.Registration;
+import com.sametech.models.SessionState;
+import com.sametech.models.UserSession;
+import com.sametech.repo.PostgresUserRepository;
+import com.sametech.repo.interfaces.UserRepository;
+import com.sametech.router.RequestRouter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.*;
-import java.nio.file.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.channels.*;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
 import java.nio.ByteBuffer;
@@ -16,25 +20,23 @@ import java.net.InetSocketAddress;
 
 public class Main {
     private static final Logger log = LoggerFactory.getLogger(Main.class);
-    private static Selector selector;
-    private static final BlockingQueue<String> dataQueue =
-            new LinkedBlockingQueue<>();
-    private static final int BATCH_SIZE = 100;
     private static final int PORT = 5050;
+    private static Selector selector;
 
-    static {
-        Thread writerThread = new Thread(Main::processBatches);
-        writerThread.setDaemon(true);
-        writerThread.start();
-    }
+    private static final UserRepository userRepository = new PostgresUserRepository();
+    private static final Registration registrationHandler = new Registration(userRepository);
+    private static final Login loginHandler = new Login(userRepository);
+    private static final RequestRouter router = new RequestRouter(registrationHandler, loginHandler);
 
-    public static void main(String[] args) throws IOException {
+    static void main() throws IOException {
         selector = Selector.open();
+
         var serverChannel = ServerSocketChannel.open();
         serverChannel.bind(new InetSocketAddress(PORT), 1000);
         serverChannel.configureBlocking(false);
         serverChannel.register(selector, SelectionKey.OP_ACCEPT);
-        log.info("Server started on address: " + serverChannel.getLocalAddress());
+
+        log.info("Server started on address: {}", serverChannel.getLocalAddress());
 
         while (true) {
             try {
@@ -44,134 +46,116 @@ public class Main {
 
                 while (iter.hasNext()) {
                     SelectionKey key = iter.next();
-                    log.info("Selected key: " + key);
                     iter.remove();
 
                     try {
+                        if (!key.isValid()) continue;
+
                         if (key.isAcceptable()) handleAccept(serverChannel);
                         else if (key.isReadable()) handleRequest(key);
                         else if (key.isWritable()) handleResponse(key);
                     } catch (IOException e) {
-                        log.error("Client Error: " + e.getMessage());
-                        key.cancel();
-                        if (key.channel() != null) key.channel().close();
+                        log.error("Client Error: {}", e.getMessage());
+                        closeKey(key);
                     }
                 }
             } catch (Exception e) {
-                log.error("Critical Server Error: " + e.getMessage());
+                log.error("Critical Server Error: {}",e.getMessage());
             }
         }
     }
 
     private static void handleAccept(ServerSocketChannel server) throws IOException {
-        var welcomeMessage = "Welcome to the Sametech Server!\n";
         SocketChannel client = server.accept();
-        ByteBuffer buffer = ByteBuffer.wrap(welcomeMessage.getBytes());
-        client.write(buffer);
+        if (client == null) return;
+
         client.configureBlocking(false);
-        client.register(selector, SelectionKey.OP_READ);
-        log.info("Accepted connection from: " + client.getRemoteAddress());
+
+        UserSession session = new UserSession();
+        session.state = SessionState.AWAITING_MENU_CHOICE;
+
+        SelectionKey key = client.register(selector, SelectionKey.OP_READ, session);
+        log.info("New session started for: {}", client.getRemoteAddress());
+
+        var menu = "Welcome to Sametech!\n1. Create Account\n2. Login\nSelect an option: ";
+        sendResponse(key,menu);
     }
 
     private static void handleResponse(SelectionKey key)
             throws IOException {
         var client = (SocketChannel) key.channel();
-        var buffer = (ByteBuffer) key.attachment();
-        log.info("Received Response: " + new String(buffer.array()));
+        var session = (UserSession) key.attachment();
 
-        if (buffer.hasRemaining()) {
-            client.write(buffer);
-        }
-        if (!buffer.hasRemaining()) {
+        if (session == null) {
             key.interestOps(SelectionKey.OP_READ);
-            key.attach(null);
+            return;
         }
-    }
 
-    private static void handleRequest(SelectionKey key)
-            throws IOException {
-        var client = (SocketChannel) key.channel();
-        var buffer = ByteBuffer.allocate(256);
-        int byteRead = client.read(buffer);
-        log.info("Byte read: " + byteRead);
-        var message = new String(buffer.array()).trim();
-        log.info("Received request: " + message);
+        ByteBuffer buffer = session.pendingWrite;
+        if (buffer == null) {
+            key.interestOps(SelectionKey.OP_READ);
+            return;
+        }
+        client.write(buffer);
 
-        if ("bye".equals(message)) {
-            log.info("Closing connection: " + client.getRemoteAddress());
-            client.close();
+        if (!buffer.hasRemaining()) {
+            session.pendingWrite = null;
+            key.interestOps(SelectionKey.OP_READ);
         } else {
-            String[] nameAndPhoneNumber = message.split(",");
-            log.info("Count: " + nameAndPhoneNumber.length);
-            if (nameAndPhoneNumber.length < 2) {
-                try {
-                    Thread.sleep(1_000);
-                } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
-                }
-                sendResponse(key, "Error: use format 'Name, PhoneNumber'\n");
-                return;
-            }
-            dataQueue.offer(message);
-            sendResponse(key, "Processing your request...\n");
+            key.interestOps(SelectionKey.OP_WRITE);
         }
     }
 
-    private static void processBatches() {
-        List<String> batch = new ArrayList<>(BATCH_SIZE);
-        while (true) {
-            try {
-                var firstItem = dataQueue.take();
-                batch.add(firstItem);
-                dataQueue.drainTo(batch, BATCH_SIZE - 1);
-                saveBatchToDb(batch);
-                batch.clear();
-            } catch (SQLException | InterruptedException e) {
-                log.error("Error: " + e.getMessage());
-            }
+    private static void handleRequest(SelectionKey key) throws IOException {
+        var client = (SocketChannel) key.channel();
+        var session = (UserSession) key.attachment();
+
+        if (session == null) {
+            closeKey(key);
+            return;
         }
-    }
 
-    private static void saveBatchToFile(List<String> batch)
-            throws IOException {
-        var sb = new StringBuilder();
-        for (var entry : batch) {
-            sb.append(entry).append(System.lineSeparator());
+        ByteBuffer buffer = session.readBuffer;
+        int byteRead = client.read(buffer);
+        if (byteRead == -1) {
+            closeKey(key);
+            return;
         }
-        Files.write(Paths.get("clients.txt"), sb.toString().getBytes(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        IO.println("Batch flushed: Records saved " + batch.size());
-    }
 
-    private static void saveBatchToDb(List<String> batch) throws SQLException {
-        String sql = "INSERT INTO clients (name, phone) VALUES (?, ?)";
+        if (byteRead == 0) return;
 
-        try (Connection conn = PostgresManager.getConnection();
-             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+        buffer.flip();
+        String input = StandardCharsets.UTF_8.decode(buffer).toString().trim();
+        buffer.clear();
 
-            conn.setAutoCommit(false); // Start Transaction
-
-            for (var task : batch) {
-                String[] parts = task.split(",");
-                if (parts.length >= 2) {
-                    pstmt.setString(1, parts[0].trim());
-                    pstmt.setString(2, parts[1].trim());
-                    pstmt.addBatch(); // Add to the internal buffer
-                }
-            }
-
-            pstmt.executeBatch(); // Send all 100+ rows in one network trip
-            conn.commit();        // Finalize
-            log.info("Postgres: Batch of " + batch.size() + " saved.");
-
-        } catch (SQLException e) {
-            // Log the error and re-throw to trigger your client notification logic
-            throw new RuntimeException(e.getMessage(), e);
-        }
+        router.route(session, input, message -> sendResponse(key, message));
     }
 
     private static void sendResponse(SelectionKey key, String message) {
-        key.attach(ByteBuffer.wrap(message.getBytes()));
+        var session = (UserSession) key.attachment();
+        if (session == null) return;
+        ByteBuffer encode = StandardCharsets.UTF_8.encode(message);
+
+        if (session.pendingWrite == null) {
+            session.pendingWrite = encode;
+        } else {
+            ByteBuffer combined = ByteBuffer.allocate(session.pendingWrite.remaining() + encode.remaining());
+            combined.put(session.pendingWrite);
+            combined.put(encode);
+            combined.flip();
+            session.pendingWrite = combined;
+        }
+
         key.interestOps(SelectionKey.OP_WRITE);
         selector.wakeup();
+    }
+
+    private static void closeKey(SelectionKey key) {
+        try {
+            key.cancel();
+            if (key.channel() != null) key.channel().close();
+        } catch (IOException e) {
+            log.warn("Error closing channel: {}", e.getMessage());
+        }
     }
 }

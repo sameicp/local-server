@@ -1,4 +1,4 @@
-package com.sametech;
+package com.sametech.repo;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
