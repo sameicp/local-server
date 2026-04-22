@@ -15,6 +15,8 @@ public class UserSession {
     public String tempPassword;
     public String tempPasswordConfirm;
 
+    public int attempts = 0;
+
     public ByteBuffer pendingWrite;
     public final ByteBuffer readBuffer = ByteBuffer.allocate(512);
 }

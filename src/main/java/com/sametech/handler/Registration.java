@@ -89,7 +89,7 @@ public class Registration {
                    responder.send(
                            "Registration successful!\n" +
                                    "Please log in to access your account.\n" +
-                                   "1. Register\n2. Login\nSelect an option: "
+                                   "1. Register\n2. Login\nEnter->"
                    );
                } catch (SQLException e) {
                    responder.send("Registration failed. Please try again later.\n");

@@ -21,27 +21,49 @@ public class Login {
             case AWAITING_LOGIN_EMAIL -> {
                 session.tempEmail = input;
                 session.state = SessionState.AWAITING_LOGIN_PASSWORD;
+                session.attempts++;
                 responder.send("Please enter your password: ");
             }
             case AWAITING_LOGIN_PASSWORD -> {
                 try {
                     Optional<UserResponse> maybeUser = userRepository.findByEmail(session.tempEmail);
-                     if (maybeUser.isEmpty()) {
-                         session.state = SessionState.AWAITING_LOGIN_EMAIL;
-                         responder.send("User not found. Please try again with a valid email: ");
+                     if (maybeUser.isEmpty() || session.attempts > 3) {
+                         session.state = SessionState.AWAITING_MENU_CHOICE;
+                         responder.send("""
+                                 
+                                 Account not found.
+                                 1. Register
+                                 2. Login
+                                 Enter-> """);
                          return;
                      }
 
                     UserResponse userResponse = maybeUser.get();
                     String hashedInput = PasswordUtil.hash(input);
-
                     if (!userResponse.passwordHash().equals(hashedInput)) {
                         responder.send("Incorrect password. Please try again: ");
+                        session.attempts++;
                         return;
                     }
 
                     session.state = SessionState.AUTHENTICATED;
-                    responder.send("\n\nLogin successful! Welcome, " + userResponse.fullName() + ".\n\n");
+                    session.tempEmail = userResponse.email();
+                    responder.send(
+                            """
+                                      _________                   ___________           .__    \s
+                                     /   _____/____    _____   ___\\__    ___/___   ____ |  |__ \s
+                                     \\_____  \\\\__  \\  /     \\_/ __ \\|    |_/ __ \\_/ ___\\|  |  \\\s
+                                     /        \\/ __ \\|  Y Y  \\  ___/|    |\\  ___/\\  \\___|   Y  \\
+                                    /_______  (____  /__|_|  /\\___  >____| \\___  >\\___  >___|  /
+                                            \\/     \\/      \\/     \\/           \\/     \\/     \\/\s
+                                            
+                                    Welcome %s, Cheers
+                                    
+                                    1. View profile
+                                    2. Get Motivation
+                                    3. Logout
+                                    Enter->""".formatted(userResponse.fullName())
+                    );
 
                 } catch (Exception e) {
                     responder.send("An error occurred during login.\n");
